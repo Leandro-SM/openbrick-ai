@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import random
 import re
@@ -59,6 +60,40 @@ _RESERVED_SQL_WORDS = {
     "view",
     "union",
     "limit",
+    "having",
+    "distinct",
+    "case",
+    "when",
+    "then",
+    "else",
+    "end",
+    "between",
+    "in",
+    "is",
+    "like",
+    "set",
+    "exists",
+    "cross",
+    "inner",
+    "left",
+    "right",
+    "full",
+    "outer",
+    "using",
+    "with",
+    "grant",
+    "revoke",
+    "references",
+    "foreign",
+    "unique",
+    "check",
+    "constraint",
+    "default",
+    "all",
+    "desc",
+    "asc",
+    "to",
+    "for",
 }
 
 _PT_STOPWORDS = {
@@ -245,9 +280,88 @@ def normalize_table_identifier(
     return f"{c}.{s}.{t}", t
 
 
+def _quote_col_ident(col_name: str) -> str:
+    """Envolve nomes de colunas reservados ou especiais em backticks compatíveis com Databricks e SQLite."""
+    clean = str(col_name or "").strip().strip("`")
+    if clean.lower() in _RESERVED_SQL_WORDS or not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", clean):
+        return f"`{clean}`"
+    return clean
+
+
+def _split_top_level_commas(spec: str) -> List[str]:
+    """Divide argumentos de tipos complexos (ex.: MAP<STRING, ARRAY<INT>>) respeitando aninhamento `<...>`."""
+    parts: List[str] = []
+    depth = 0
+    buf: List[str] = []
+    for ch in spec:
+        if ch == "<":
+            depth += 1
+            buf.append(ch)
+        elif ch == ">":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_struct_fields(struct_sql_type: str) -> List[Tuple[str, str]]:
+    """Extrai pares `(field_name, normalized_type)` de um tipo `STRUCT<...>`."""
+    up = struct_sql_type.strip()
+    m = re.match(r"^STRUCT\s*<([\s\S]*)>$", up, flags=re.IGNORECASE)
+    if not m:
+        return [("valor", "STRING")]
+    inner = m.group(1).strip()
+    if not inner:
+        return [("valor", "STRING")]
+    fields: List[Tuple[str, str]] = []
+    for idx, entry in enumerate(_split_top_level_commas(inner), start=1):
+        if ":" in entry:
+            f_name, f_type = entry.split(":", 1)
+        else:
+            tokens = entry.split(None, 1)
+            f_name = tokens[0] if tokens else f"campo_{idx}"
+            f_type = tokens[1] if len(tokens) > 1 else "STRING"
+        clean_name = f_name.strip().strip("`") or f"campo_{idx}"
+        fields.append((clean_name, normalize_sql_type(f_type)))
+    return fields or [("valor", "STRING")]
+
+
 def normalize_sql_type(raw_type: str) -> str:
-    """Mapeia tipos variados de SQL/SQLite/Spark para tipos compatíveis com Databricks Delta SQL."""
-    up = (raw_type or "STRING").upper().strip()
+    """Mapeia tipos variados de SQL/SQLite/Spark (incluindo ARRAY/MAP/STRUCT) para tipos compatíveis com Databricks Delta SQL."""
+    cleaned = re.sub(r"\bGENERATED\s+(?:ALWAYS|BY\s+DEFAULT)\s+AS\s+IDENTITY\b", "", raw_type or "STRING", flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bNOT\s+NULL\b", "", cleaned, flags=re.IGNORECASE).strip()
+    up = (cleaned or "STRING").upper().strip()
+
+    m_arr = re.match(r"^ARRAY\s*<([\s\S]+)>$", up)
+    if m_arr:
+        return f"ARRAY<{normalize_sql_type(m_arr.group(1))}>"
+    if up == "ARRAY":
+        return "ARRAY<STRING>"
+
+    m_map = re.match(r"^MAP\s*<([\s\S]+)>$", up)
+    if m_map:
+        kv = _split_top_level_commas(m_map.group(1))
+        k_t = normalize_sql_type(kv[0]) if kv else "STRING"
+        v_t = normalize_sql_type(kv[1]) if len(kv) > 1 else "STRING"
+        return f"MAP<{k_t}, {v_t}>"
+    if up == "MAP":
+        return "MAP<STRING, STRING>"
+
+    m_struct = re.match(r"^STRUCT\s*<([\s\S]+)>$", up)
+    if m_struct:
+        parsed_fields = _parse_struct_fields(up)
+        rendered = ", ".join(f"{fn}: {ft}" for fn, ft in parsed_fields)
+        return f"STRUCT<{rendered}>"
+    if up == "STRUCT":
+        return "STRUCT<valor: STRING>"
+
     base = re.sub(r"\(.*\)", "", up).strip()
     if base in {"BIGINT", "LONG", "INTEGER", "SMALLINT", "TINYINT"}:
         return "BIGINT"
@@ -267,33 +381,76 @@ def normalize_sql_type(raw_type: str) -> str:
 def _detect_domain(description: str, preset_key: str = "custom") -> str:
     low = _strip_accents(description or "").lower().strip()
     if low:
-        if any(
+        sql_tech_ctx = any(
             k in low
+            for k in ["sql", "query", "warehouse", "lakehouse", "spark", "cluster", "banco de dados", "etl"]
+        )
+        fleet_logistics_ctx = any(
+            k in low
+            for k in ["frota", "motorista", "placa", "veiculo", "caminhao", "frete", "manutencao", "sinistro", "vistoria"]
+        )
+
+        med_strong = sum(
+            2
             for k in [
                 "medic",
                 "clinica",
                 "hospital",
                 "paciente",
-                "consulta",
                 "especialidade",
                 "telemedicina",
                 "prontuario",
                 "ambulator",
-                "saude",
+                "doutor",
+                "enferm",
             ]
-        ) or ("csat" in low and any(k in low for k in ["atendimento", "medico", "doutor", "clinica", "paciente"])):
-            return "medical_csat"
+            if k in low
+        )
+        if not sql_tech_ctx and "consulta" in low and ("csat" in low or "atendimento" in low or med_strong > 0):
+            med_strong += 1
+        if "saude" in low and not any(k in low for k in ["colaborador", "funcionario", "rh", "recursos humanos"]):
+            med_strong += 1
 
-        if any(k in low for k in ["ecommerce", "e-commerce", "pedido", "carrinho", "varejo", "loja", "entrega", "produto"]):
-            return "ecommerce_orders"
+        ecom_score = 0
+        if not fleet_logistics_ctx:
+            ecom_score += sum(2 for k in ["ecommerce", "e-commerce", "carrinho", "varejo", "loja"] if k in low)
+            ecom_score += sum(1 for k in ["pedido", "entrega", "produto"] if k in low and med_strong == 0)
 
-        if any(k in low for k in ["pix", "fraude", "antifraude", "transac", "cartao", "banco", "fatura", "cobranca"]):
-            return "financial_pix_fraud"
+        pix_score = sum(
+            2 for k in ["pix", "fraude", "antifraude", "cartao", "fatura", "cobranca", "correntista"] if k in low
+        )
+        if "transac" in low:
+            pix_score += 2
+        if "banco" in low and "banco de dados" not in low:
+            pix_score += 1
 
-        if any(k in low for k in ["colaborador", "clima", "enps", "turnover", "recursos humanos", "diretoria", "funcionario"]):
-            return "hr_people_analytics"
+        hr_score = sum(
+            2
+            for k in [
+                "colaborador",
+                "enps",
+                "turnover",
+                "recursos humanos",
+                "funcionario",
+                "clima organizacional",
+                "pesquisa de clima",
+            ]
+            if k in low
+        )
+        if "clima" in low or "diretoria" in low:
+            hr_score += 1
 
-        if "csat" in low or "nps" in low or "satisfacao" in low:
+        scores = {
+            "medical_csat": med_strong,
+            "ecommerce_orders": ecom_score,
+            "financial_pix_fraud": pix_score,
+            "hr_people_analytics": hr_score,
+        }
+        best_domain, best_score = max(scores.items(), key=lambda kv: kv[1])
+        if best_score > 0 and not fleet_logistics_ctx:
+            return best_domain
+
+        if ("csat" in low or "nps" in low or "satisfacao" in low) and not fleet_logistics_ctx:
             return "service_csat"
 
         return "custom"
@@ -380,11 +537,14 @@ class TestTableGenerator:
             raise ValueError(f"A quantidade máxima por execução é de {MAX_SYNTHETIC_ROWS} linhas.")
 
         preset_info = TEST_TABLE_PRESETS.get(preset_key, TEST_TABLE_PRESETS["custom"])
-        resolved_desc = (description or "").strip() or preset_info.get("description", "").strip()
         clean_existing = (existing_table or "").strip()
-
-        if not resolved_desc and clean_existing:
+        user_desc = (description or "").strip()
+        if user_desc:
+            resolved_desc = user_desc
+        elif clean_existing:
             resolved_desc = f"Simular registros realistas para popular a tabela {clean_existing}."
+        else:
+            resolved_desc = preset_info.get("description", "").strip()
         if not resolved_desc:
             raise ValueError("A descrição do cenário de teste não pode estar vazia.")
 
@@ -413,10 +573,14 @@ class TestTableGenerator:
                 full_tbl, short_tbl = self._preserve_existing_table_identifier(clean_existing)
 
             if mode == "populate_existing":
+                first_insertable = next(
+                    (c for c in existing_cols if not c.get("identity_always")),
+                    existing_cols[0],
+                )
                 start_index, id_prefix, id_width = self._detect_existing_id_offset(
                     clean_existing,
-                    existing_cols[0]["name"],
-                    existing_cols[0]["type"],
+                    first_insertable["name"],
+                    first_insertable["type"],
                 )
         else:
             mode = "create_new"
@@ -440,6 +604,11 @@ class TestTableGenerator:
                 row_count=min(n_rows, 20),
                 existing_cols=existing_cols,
                 start_index=start_index,
+                mode=mode,
+                preset_key=preset_key,
+                id_prefix=id_prefix,
+                id_width=id_width,
+                rng=rng,
             )
             if mode == "create_new" and not (table_name or "").strip() and llm_tbl_name:
                 full_tbl, short_tbl = normalize_table_identifier(
@@ -521,19 +690,30 @@ class TestTableGenerator:
             raise ValueError(
                 f"A tabela existente '{existing_table}' não foi encontrada ou não possui colunas visíveis no Lakehouse."
             )
-        normalized: List[Dict[str, str]] = []
+        normalized: List[Dict[str, Any]] = []
         for col in cols:
             raw_name = str(col.get("name", "")).strip()
             if not raw_name or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", raw_name):
                 continue
-            normalized.append(
-                {
-                    "name": raw_name,
-                    "type": normalize_sql_type(str(col.get("type", "STRING"))),
-                    "comment": str(col.get("comment", "") or ""),
-                }
+            raw_type_str = str(col.get("type", "STRING"))
+            raw_comment_str = str(col.get("comment", "") or "")
+            is_identity_always = bool(
+                col.get("identity_always")
+                or re.search(
+                    r"\bGENERATED\s+ALWAYS\s+AS\s+IDENTITY\b",
+                    f"{raw_type_str} {raw_comment_str}",
+                    flags=re.IGNORECASE,
+                )
             )
-        if not normalized:
+            entry: Dict[str, Any] = {
+                "name": raw_name,
+                "type": normalize_sql_type(raw_type_str),
+                "comment": raw_comment_str,
+            }
+            if is_identity_always:
+                entry["identity_always"] = True
+            normalized.append(entry)
+        if not normalized or not any(not c.get("identity_always") for c in normalized):
             raise ValueError(f"A tabela '{existing_table}' não possui colunas SQL válidas para população.")
         return normalized
 
@@ -564,23 +744,48 @@ class TestTableGenerator:
         first_col: str,
         first_col_type: str,
     ) -> Tuple[int, Optional[str], int]:
-        try:
-            sample = self.client.query_df(f"SELECT {first_col} FROM {table_ref}", limit=500)
-        except Exception:
-            return 1, None, 4
-
-        if sample.empty or first_col not in sample.columns:
-            return 1, None, 4
-
-        series = sample[first_col].dropna()
-        if series.empty:
-            return len(sample) + 1, None, 4
+        q_col = _quote_col_ident(first_col)
 
         if first_col_type in {"BIGINT", "INT"}:
-            nums = pd.to_numeric(series, errors="coerce").dropna()
-            if not nums.empty:
-                return int(nums.max()) + 1, None, 0
-            return len(sample) + 1, None, 0
+            try:
+                agg_df = self.client.query_df(
+                    f"SELECT MAX({q_col}) AS max_id, COUNT(*) AS total_cnt FROM {table_ref}"
+                )
+                if not agg_df.empty:
+                    max_val = agg_df.iloc[0].get("max_id")
+                    cnt_val = agg_df.iloc[0].get("total_cnt")
+                    if max_val is not None and not pd.isna(max_val):
+                        return int(float(max_val)) + 1, None, 0
+                    if cnt_val is not None and not pd.isna(cnt_val) and int(cnt_val) > 0:
+                        return int(cnt_val) + 1, None, 0
+            except Exception:
+                pass
+            return 1, None, 0
+
+        total_cnt = 0
+        try:
+            cnt_df = self.client.query_df(f"SELECT COUNT(*) AS total_cnt FROM {table_ref}")
+            if not cnt_df.empty and cnt_df.iloc[0].get("total_cnt") is not None:
+                total_cnt = int(cnt_df.iloc[0]["total_cnt"])
+        except Exception:
+            total_cnt = 0
+
+        try:
+            sample = self.client.query_df(
+                f"SELECT {q_col} AS id_val FROM {table_ref} "
+                f"WHERE {q_col} IS NOT NULL "
+                f"ORDER BY LENGTH({q_col}) DESC, {q_col} DESC",
+                limit=200,
+            )
+        except Exception:
+            return (total_cnt + 1 if total_cnt > 0 else 1), None, 4
+
+        if sample.empty or "id_val" not in sample.columns:
+            return (total_cnt + 1 if total_cnt > 0 else 1), None, 4
+
+        series = sample["id_val"].dropna()
+        if series.empty:
+            return (total_cnt + 1 if total_cnt > 0 else 1), None, 4
 
         max_num = 0
         detected_prefix: Optional[str] = None
@@ -589,27 +794,41 @@ class TestTableGenerator:
             m = re.match(r"^(.*?)(\d+)$", val.strip())
             if m:
                 num = int(m.group(2))
-                if num >= max_num:
+                if num > max_num or (num == max_num and detected_prefix is None):
                     max_num = num
                     detected_prefix = m.group(1)
                     detected_width = len(m.group(2))
         if detected_prefix is not None and max_num > 0:
             return max_num + 1, detected_prefix, detected_width
-        return len(sample) + 1, None, 4
+        return max(total_cnt, len(sample)) + 1, None, 4
 
     def _try_live_llm_generation(
         self,
         description: str,
         row_count: int,
-        existing_cols: List[Dict[str, str]],
+        existing_cols: List[Dict[str, Any]],
         start_index: int,
-    ) -> Tuple[str, str, List[Dict[str, str]], List[Dict[str, Any]]]:
+        mode: str = "create_new",
+        preset_key: str = "custom",
+        id_prefix: Optional[str] = None,
+        id_width: int = 4,
+        rng: Optional[random.Random] = None,
+    ) -> Tuple[str, str, List[Dict[str, Any]], List[Dict[str, Any]]]:
+        local_rng = rng or random.Random(42)
+        domain = _detect_domain(description, preset_key=preset_key)
+        base_date = date(2026, 12, 1)
+
         schema_instruction = ""
         if existing_cols:
-            cols_spec = [{"name": c["name"], "type": c["type"]} for c in existing_cols]
+            cols_spec = [{"name": c["name"], "type": c["type"]} for c in existing_cols if not c.get("identity_always")]
+            id_hint = (
+                f" Format sequential IDs as '{id_prefix}{start_index:0{max(1, id_width)}d}'."
+                if id_prefix is not None
+                else f" Start sequential IDs at {start_index}."
+            )
             schema_instruction = (
                 f"\nIMPORTANT: The target table already exists. You MUST use these exact columns and types: "
-                f"{cols_spec}. Start sequential IDs at {start_index}."
+                f"{cols_spec}.{id_hint}"
             )
 
         prompt = (
@@ -654,27 +873,95 @@ class TestTableGenerator:
             if not final_cols:
                 return "", "", [], []
 
-        # Map exact raw LLM keys first, falling back to sanitized keys
+        insertable_cols = [c for c in final_cols if not c.get("identity_always")]
+        first_insertable_name = insertable_cols[0]["name"] if insertable_cols else ""
+
+        # Map exact raw LLM keys first, falling back to sanitized keys, rejecting 0%-matched rows
         coerced_rows: List[Dict[str, Any]] = []
         for item in raw_rows:
-            if not isinstance(item, dict):
+            if not isinstance(item, dict) or not item:
                 continue
             norm_lookup: Dict[str, Any] = {}
             for k, v in item.items():
                 sk = sanitize_sql_identifier(k, fallback="col")
                 if sk not in norm_lookup:
                     norm_lookup[sk] = v
-            row_out: Dict[str, Any] = {}
+
+            matched_cols = 0
+            raw_matched: Dict[str, Tuple[bool, Any]] = {}
             for col in final_cols:
                 c_name = col["name"]
                 orig_key = raw_name_by_final.get(c_name, c_name)
+                sk_target = sanitize_sql_identifier(c_name, fallback="col")
                 if orig_key in item:
-                    val = item[orig_key]
+                    raw_matched[c_name] = (True, item[orig_key])
+                    matched_cols += 1
                 elif c_name in item:
-                    val = item[c_name]
+                    raw_matched[c_name] = (True, item[c_name])
+                    matched_cols += 1
+                elif sk_target in norm_lookup:
+                    raw_matched[c_name] = (True, norm_lookup[sk_target])
+                    matched_cols += 1
                 else:
-                    val = norm_lookup.get(sanitize_sql_identifier(c_name, fallback="col"))
-                row_out[c_name] = self._coerce_value(val, col["type"])
+                    raw_matched[c_name] = (False, None)
+
+            if matched_cols == 0:
+                continue
+
+            row_offset = len(coerced_rows)
+            row_idx = start_index + row_offset
+            is_bad = (row_offset % 4) == 3
+            row_out: Dict[str, Any] = {}
+            for col in final_cols:
+                c_name = col["name"]
+                c_type = col["type"]
+                low_c = _strip_accents(c_name).lower()
+                is_first_insertable = (c_name == first_insertable_name)
+                found_key, raw_val = raw_matched[c_name]
+
+                # In populate_existing mode, guarantee non-colliding sequential IDs on primary/first ID column
+                if (
+                    mode == "populate_existing"
+                    and is_first_insertable
+                    and (
+                        low_c == "id"
+                        or low_c.endswith("_id")
+                        or low_c.startswith("id_")
+                        or id_prefix is not None
+                        or c_type in {"BIGINT", "INT"}
+                    )
+                ):
+                    row_out[c_name] = self._generate_column_value(
+                        col_name=c_name,
+                        col_type=c_type,
+                        is_first_col=True,
+                        idx=row_idx,
+                        offset=row_offset,
+                        is_bad=is_bad,
+                        domain=domain,
+                        description=description,
+                        id_prefix=id_prefix,
+                        id_width=id_width,
+                        base_date=base_date,
+                        rng=local_rng,
+                    )
+                elif found_key:
+                    row_out[c_name] = self._coerce_value(raw_val, c_type)
+                else:
+                    row_out[c_name] = self._generate_column_value(
+                        col_name=c_name,
+                        col_type=c_type,
+                        is_first_col=is_first_insertable,
+                        idx=row_idx,
+                        offset=row_offset,
+                        is_bad=is_bad,
+                        domain=domain,
+                        description=description,
+                        id_prefix=id_prefix,
+                        id_width=id_width,
+                        base_date=base_date,
+                        rng=local_rng,
+                    )
             coerced_rows.append(row_out)
 
         if not coerced_rows:
@@ -744,6 +1031,30 @@ class TestTableGenerator:
                 rng=rng,
             )
             return table_comment, schema_cols, rows
+
+        # Honor explicit user column specifications (e.g., "com colunas col1, col2, col3") even inside known domains
+        explicit_header = bool(
+            re.search(
+                r"(?:com\s+(?:as\s+|os\s+)?(?:colunas?|campos?)\b|(?:colunas?|campos?)\s*:)",
+                description,
+                re.IGNORECASE,
+            )
+        )
+        if explicit_header:
+            custom_cols = self._extract_explicit_columns(description)
+            if len(custom_cols) >= 2:
+                table_comment = f"Tabela sintética de teste gerada a partir do cenário: {description[:140]}"
+                rows = self._synthesize_rows_for_schema(
+                    schema_cols=custom_cols,
+                    description=description,
+                    preset_key=preset_key,
+                    row_count=row_count,
+                    start_index=start_index,
+                    id_prefix=id_prefix,
+                    id_width=id_width,
+                    rng=rng,
+                )
+                return table_comment, custom_cols, rows
 
         if domain == "medical_csat":
             return self._build_medical_csat_dataset(row_count=row_count, start_index=start_index, rng=rng)
@@ -1041,6 +1352,67 @@ class TestTableGenerator:
             )
         return table_comment, schema_cols, rows
 
+    def _extract_explicit_columns(self, description: str) -> List[Dict[str, str]]:
+        """Extrai lista explícita de colunas somente quando o usuário realmente enumera campos (e não frases preposicionadas)."""
+        m_explicit = re.search(
+            r"(?:com\s+(?:as\s+|os\s+)?(?:colunas?|campos?)\s*:?\s*|(?:colunas?|campos?)\s*:\s*)([^\n.;]+)",
+            description,
+            re.IGNORECASE,
+        )
+        tail = ""
+        if m_explicit:
+            tail = m_explicit.group(1)
+        else:
+            m_comma_list = re.search(r"\bcom\s+([^\n.;]+)", description, re.IGNORECASE)
+            if m_comma_list and ("," in m_comma_list.group(1) or "_" in m_comma_list.group(1)):
+                tail = m_comma_list.group(1)
+
+        if not tail:
+            return []
+
+        extracted_cols: List[Dict[str, str]] = []
+        raw_items = re.split(r",|\s+e\s+|\s+and\s+|/", tail)
+        if not m_explicit and len(raw_items) < 2:
+            return []
+
+        for item in raw_items:
+            cleaned_phrase = re.sub(r"\([^)]*\)", "", item).strip()
+            tokens = [
+                t
+                for t in re.findall(r"[A-Za-zÀ-ÿ0-9_]+", cleaned_phrase)
+                if _strip_accents(t).lower() not in {"de", "do", "da", "dos", "das", "o", "a", "os", "as", "em", "um", "uma", "na", "no"}
+            ]
+            if not tokens:
+                continue
+            col_name = sanitize_sql_identifier("_".join(tokens[:3]), fallback="")
+            if not col_name or len(col_name) < 2:
+                continue
+            col_type = self._infer_column_type_from_name(col_name)
+            extracted_cols.append(
+                {
+                    "name": col_name,
+                    "type": col_type,
+                    "comment": f"Atributo {col_name} extraído da descrição do cenário.",
+                }
+            )
+
+        if len(extracted_cols) < 2:
+            return []
+
+        deduped = self._sanitize_and_dedup_columns(extracted_cols)
+        names = {c["name"] for c in deduped}
+        if not any(n == "id" or n.endswith("_id") or n.startswith("id_") for n in names):
+            deduped.insert(
+                0,
+                {"name": "registro_id", "type": "STRING", "comment": "Identificador único do registro sintético."},
+            )
+        if not any("data" in n or "date" in n for n in names):
+            deduped.insert(
+                1,
+                {"name": "data_referencia", "type": "DATE", "comment": "Data de referência do registro."},
+            )
+        return deduped[:14]
+
     def _infer_custom_schema(
         self,
         description: str,
@@ -1059,50 +1431,9 @@ class TestTableGenerator:
                 {"name": "comentario", "type": "STRING", "comment": "Comentário aberto sobre a experiência."},
             ], table_comment
 
-        extracted_cols: List[Dict[str, str]] = []
-        m = re.search(
-            r"(?:com\s+(?:as\s+|os\s+)?(?:colunas?\s+|campos?\s+)?|colunas?\s*:?\s*|campos?\s*:?\s*)([^\n.;]+)",
-            description,
-            re.IGNORECASE,
-        )
-        if m:
-            tail = m.group(1)
-            raw_items = re.split(r",|\s+e\s+|\s+and\s+|/", tail)
-            for item in raw_items:
-                cleaned_phrase = re.sub(r"\([^)]*\)", "", item).strip()
-                tokens = [
-                    t
-                    for t in re.findall(r"[A-Za-zÀ-ÿ0-9_]+", cleaned_phrase)
-                    if _strip_accents(t).lower() not in {"de", "do", "da", "dos", "das", "o", "a", "os", "as", "em", "um", "uma"}
-                ]
-                if not tokens:
-                    continue
-                col_name = sanitize_sql_identifier("_".join(tokens[:3]), fallback="")
-                if not col_name or len(col_name) < 2:
-                    continue
-                col_type = self._infer_column_type_from_name(col_name)
-                extracted_cols.append(
-                    {
-                        "name": col_name,
-                        "type": col_type,
-                        "comment": f"Atributo {col_name} extraído da descrição do cenário.",
-                    }
-                )
-
-        if extracted_cols:
-            deduped = self._sanitize_and_dedup_columns(extracted_cols)
-            names = {c["name"] for c in deduped}
-            if not any(n == "id" or n.endswith("_id") for n in names):
-                deduped.insert(
-                    0,
-                    {"name": "registro_id", "type": "STRING", "comment": "Identificador único do registro sintético."},
-                )
-            if not any("data" in n or "date" in n for n in names):
-                deduped.insert(
-                    1,
-                    {"name": "data_referencia", "type": "DATE", "comment": "Data de referência do registro."},
-                )
-            return deduped[:14], table_comment
+        deduped = self._extract_explicit_columns(description)
+        if deduped:
+            return deduped, table_comment
 
         return [
             {"name": "registro_id", "type": "STRING", "comment": "Identificador único do registro de teste."},
@@ -1194,6 +1525,92 @@ class TestTableGenerator:
         first = _BR_FIRST_NAMES[idx % len(_BR_FIRST_NAMES)]
         last = _BR_LAST_NAMES[(idx * 3) % len(_BR_LAST_NAMES)]
 
+        if col_type.startswith("ARRAY<"):
+            elem_type = normalize_sql_type(col_type[6:-1])
+            return [
+                self._generate_column_value(
+                    col_name=f"{col_name}_item",
+                    col_type=elem_type,
+                    is_first_col=False,
+                    idx=idx,
+                    offset=offset,
+                    is_bad=is_bad,
+                    domain=domain,
+                    description=description,
+                    id_prefix=None,
+                    id_width=4,
+                    base_date=base_date,
+                    rng=rng,
+                ),
+                self._generate_column_value(
+                    col_name=f"{col_name}_item",
+                    col_type=elem_type,
+                    is_first_col=False,
+                    idx=idx + 1,
+                    offset=offset + 1,
+                    is_bad=False,
+                    domain=domain,
+                    description=description,
+                    id_prefix=None,
+                    id_width=4,
+                    base_date=base_date,
+                    rng=rng,
+                ),
+            ]
+
+        if col_type.startswith("MAP<"):
+            kv = _split_top_level_commas(col_type[4:-1])
+            k_type = normalize_sql_type(kv[0]) if kv else "STRING"
+            v_type = normalize_sql_type(kv[1]) if len(kv) > 1 else "STRING"
+            k_val = "origem" if k_type == "STRING" else self._generate_column_value(
+                col_name="chave",
+                col_type=k_type,
+                is_first_col=False,
+                idx=idx,
+                offset=offset,
+                is_bad=is_bad,
+                domain=domain,
+                description=description,
+                id_prefix=None,
+                id_width=4,
+                base_date=base_date,
+                rng=rng,
+            )
+            v_val = self._generate_column_value(
+                col_name=f"{col_name}_val",
+                col_type=v_type,
+                is_first_col=False,
+                idx=idx,
+                offset=offset,
+                is_bad=is_bad,
+                domain=domain,
+                description=description,
+                id_prefix=None,
+                id_width=4,
+                base_date=base_date,
+                rng=rng,
+            )
+            return {k_val: v_val}
+
+        if col_type.startswith("STRUCT<"):
+            return {
+                f_name: self._generate_column_value(
+                    col_name=f_name,
+                    col_type=f_type,
+                    is_first_col=False,
+                    idx=idx,
+                    offset=offset,
+                    is_bad=is_bad,
+                    domain=domain,
+                    description=description,
+                    id_prefix=None,
+                    id_width=4,
+                    base_date=base_date,
+                    rng=rng,
+                )
+                for f_name, f_type in _parse_struct_fields(col_type)
+            }
+
         if col_type == "BOOLEAN":
             return not is_bad
 
@@ -1207,7 +1624,7 @@ class TestTableGenerator:
             return f"{dt_str} {hour:02d}:{minute:02d}:00"
 
         if col_type in {"BIGINT", "INT"}:
-            if is_first_col or low == "id" or low.endswith("_id"):
+            if is_first_col or low == "id" or low.endswith("_id") or low.startswith("id_"):
                 return idx
             if "csat" in low or "avaliacao" in low or "qualidade" in low or "nota" in low and "nps" not in low:
                 return rng.randint(1, 2) if is_bad else rng.randint(4, 5)
@@ -1231,7 +1648,7 @@ class TestTableGenerator:
             return round(rng.uniform(85.0, 4800.0), 2)
 
         # STRING columns
-        if is_first_col or low == "id" or low.endswith("_id"):
+        if is_first_col or low == "id" or low.endswith("_id") or low.startswith("id_"):
             if id_prefix is not None:
                 return f"{id_prefix}{idx:0{max(1, id_width)}d}"
             prefix = "ATD-" if domain == "medical_csat" else ("TCK-" if "ticket" in low else "REG-")
@@ -1289,12 +1706,51 @@ class TestTableGenerator:
 
         return f"Valor_{col_name}_{idx}"
 
-    @staticmethod
-    def _coerce_value(val: Any, sql_type: str) -> Any:
+    @classmethod
+    def _coerce_value(cls, val: Any, sql_type: str) -> Any:
         if val is None or (isinstance(val, float) and (math.isnan(val) or math.isinf(val))):
             return None
 
         norm_type = normalize_sql_type(sql_type)
+        if norm_type.startswith("ARRAY<"):
+            elem_type = normalize_sql_type(norm_type[6:-1])
+            if isinstance(val, str):
+                try:
+                    parsed = json.loads(val)
+                    if isinstance(parsed, list):
+                        val = parsed
+                except Exception:
+                    val = [val]
+            if isinstance(val, (list, tuple)):
+                return [cls._coerce_value(v, elem_type) for v in val]
+            return [cls._coerce_value(val, elem_type)]
+
+        if norm_type.startswith("MAP<"):
+            kv = _split_top_level_commas(norm_type[4:-1])
+            k_type = normalize_sql_type(kv[0]) if kv else "STRING"
+            v_type = normalize_sql_type(kv[1]) if len(kv) > 1 else "STRING"
+            if isinstance(val, str):
+                try:
+                    parsed = json.loads(val)
+                    if isinstance(parsed, dict):
+                        val = parsed
+                except Exception:
+                    val = {"valor": val}
+            if isinstance(val, dict):
+                return {cls._coerce_value(k, k_type): cls._coerce_value(v, v_type) for k, v in val.items()}
+            return {cls._coerce_value("valor", k_type): cls._coerce_value(val, v_type)}
+
+        if norm_type.startswith("STRUCT<"):
+            fields = _parse_struct_fields(norm_type)
+            if isinstance(val, str):
+                try:
+                    parsed = json.loads(val)
+                    if isinstance(parsed, dict):
+                        val = parsed
+                except Exception:
+                    val = {}
+            src = val if isinstance(val, dict) else {}
+            return {fn: cls._coerce_value(src.get(fn), ft) for fn, ft in fields}
         if norm_type == "BOOLEAN":
             if isinstance(val, bool):
                 return val
@@ -1367,7 +1823,7 @@ class TestTableGenerator:
                 statements.append(f"DROP TABLE IF EXISTS {full_table_name};")
 
             col_defs = [
-                f"  {col['name']} {normalize_sql_type(col['type'])}"
+                f"  {_quote_col_ident(col['name'])} {normalize_sql_type(col['type'])}"
                 for col in schema_columns
             ]
             create_stmt = f"CREATE TABLE IF NOT EXISTS {full_table_name} (\n" + ",\n".join(col_defs) + "\n);"
@@ -1382,15 +1838,21 @@ class TestTableGenerator:
                     if c_comment:
                         safe_col_comment = re.sub(r"[\r\n]+", " ", c_comment).replace("'", "''")
                         statements.append(
-                            f"ALTER TABLE {full_table_name} ALTER COLUMN {col['name']} COMMENT '{safe_col_comment}';"
+                            f"ALTER TABLE {full_table_name} ALTER COLUMN {_quote_col_ident(col['name'])} COMMENT '{safe_col_comment}';"
                         )
 
         if df.empty:
             return statements
 
-        col_names = [c["name"] for c in schema_columns]
-        col_types = [normalize_sql_type(c["type"]) for c in schema_columns]
-        col_list_sql = ", ".join(col_names)
+        insert_cols = [
+            c for c in schema_columns if create_ddl or not c.get("identity_always")
+        ]
+        if not insert_cols:
+            return statements
+
+        col_names = [c["name"] for c in insert_cols]
+        col_types = [normalize_sql_type(c["type"]) for c in insert_cols]
+        col_list_sql = ", ".join(_quote_col_ident(c_name) for c_name in col_names)
 
         records = df[col_names].to_dict(orient="records")
         step = max(1, int(batch_size))
@@ -1412,14 +1874,41 @@ class TestTableGenerator:
 
         return statements
 
-    @staticmethod
-    def _format_sql_literal(val: Any, sql_type: str) -> str:
+    @classmethod
+    def _format_sql_literal(cls, val: Any, sql_type: str) -> str:
         if val is None:
             return "NULL"
         if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
             return "NULL"
         if not isinstance(val, (list, dict, tuple, set)) and bool(pd.isna(val)):
             return "NULL"
+
+        if sql_type.startswith("ARRAY<"):
+            elem_type = normalize_sql_type(sql_type[6:-1])
+            items = list(val) if isinstance(val, (list, tuple)) else [val]
+            rendered_items = ", ".join(cls._format_sql_literal(v, elem_type) for v in items)
+            return f"ARRAY({rendered_items})"
+
+        if sql_type.startswith("MAP<"):
+            kv = _split_top_level_commas(sql_type[4:-1])
+            k_type = normalize_sql_type(kv[0]) if kv else "STRING"
+            v_type = normalize_sql_type(kv[1]) if len(kv) > 1 else "STRING"
+            mapping = val if isinstance(val, dict) else {"valor": val}
+            pairs: List[str] = []
+            for k, v in mapping.items():
+                pairs.append(cls._format_sql_literal(k, k_type))
+                pairs.append(cls._format_sql_literal(v, v_type))
+            return f"MAP({', '.join(pairs)})"
+
+        if sql_type.startswith("STRUCT<"):
+            fields = _parse_struct_fields(sql_type)
+            src = val if isinstance(val, dict) else {}
+            struct_args: List[str] = []
+            for fn, ft in fields:
+                escaped_fn = fn.replace("'", "''")
+                struct_args.append(f"'{escaped_fn}'")
+                struct_args.append(cls._format_sql_literal(src.get(fn), ft))
+            return f"NAMED_STRUCT({', '.join(struct_args)})"
 
         if sql_type == "BOOLEAN":
             return "TRUE" if bool(val) else "FALSE"
