@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openbrick-ai"
+version = "0.1.0"
+description = "Open-source AI & Automation Suite for Databricks SQL Warehouses — runs locally or in 1 click on Google Colab (Zero Model-Serving DBUs)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+  { name = "Leandro Medeiros", email = "leandromedeiros0512@gmail.com" }
+]
+keywords = ["databricks", "sql-warehouse", "ai-automation", "colab", "gradio", "llm", "governance", "lgpd", "finops"]
+dependencies = [
+  "pandas>=2.1.0",
+  "requests>=2.31.0",
+  "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+databricks = [
+  "databricks-sql-connector>=3.0.0",
+]
+ui = [
+  "gradio>=4.40.0",
+  "plotly>=5.18.0",
+  "openpyxl>=3.1.2",
+]
+ai = [
+  "google-genai>=1.0.0",
+  "openai>=1.30.0",
+]
+colab = [
+  "databricks-sql-connector>=3.0.0",
+  "gradio>=4.40.0",
+  "plotly>=5.18.0",
+  "openpyxl>=3.1.2",
+  "google-genai>=1.0.0",
+  "openai>=1.30.0",
+  "transformers>=4.44.0",
+  "accelerate>=0.33.0",
+]
+dev = [
+  "pytest>=8.0.0",
+]
+
+[project.scripts]
+openbrick = "openbrick_ai.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
