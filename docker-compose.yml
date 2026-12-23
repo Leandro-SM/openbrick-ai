@@ -1,0 +1,24 @@
+services:
+  openbrick-ai:
+    build: .
+    container_name: openbrick-ai
+    ports:
+      - "7860:7860"
+    environment:
+      - OPENBRICK_DEMO_MODE=${OPENBRICK_DEMO_MODE:-true}
+      - OPENBRICK_READ_ONLY=${OPENBRICK_READ_ONLY:-true}
+      - DATABRICKS_HOST=${DATABRICKS_HOST:-}
+      - DATABRICKS_HTTP_PATH=${DATABRICKS_HTTP_PATH:-}
+      - DATABRICKS_TOKEN=${DATABRICKS_TOKEN:-}
+      - DATABRICKS_CATALOG=${DATABRICKS_CATALOG:-main}
+      - DATABRICKS_SCHEMA=${DATABRICKS_SCHEMA:-default}
+      - OPENBRICK_LLM_PROVIDER=${OPENBRICK_LLM_PROVIDER:-smart-offline}
+      - OPENBRICK_LLM_MODEL=${OPENBRICK_LLM_MODEL:-gemini-2.5-flash}
+      - OPENBRICK_LLM_BASE_URL=${OPENBRICK_LLM_BASE_URL:-http://localhost:11434/v1}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENBRICK_WEBHOOK_URL=${OPENBRICK_WEBHOOK_URL:-}
+      - OPENBRICK_HOST=0.0.0.0
+      - OPENBRICK_PORT=7860
+      - GRADIO_SERVER_NAME=0.0.0.0
+    restart: unless-stopped
