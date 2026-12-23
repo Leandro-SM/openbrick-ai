@@ -29,6 +29,16 @@ from .test_data import (
     normalize_table_identifier,
     sanitize_sql_identifier,
 )
+from .notebook_ui import (
+    build_executive_plotly_figure,
+    display_card,
+    render_batch_and_governance_card,
+    render_environment_card,
+    render_executive_report_card,
+    render_gradio_launch_card,
+    render_install_banner,
+    render_seed_result_card,
+)
 
 __all__ = [
     "__version__",
@@ -57,4 +67,12 @@ __all__ = [
     "infer_table_name_from_prompt",
     "normalize_table_identifier",
     "sanitize_sql_identifier",
+    "build_executive_plotly_figure",
+    "display_card",
+    "render_batch_and_governance_card",
+    "render_environment_card",
+    "render_executive_report_card",
+    "render_gradio_launch_card",
+    "render_install_banner",
+    "render_seed_result_card",
 ]
