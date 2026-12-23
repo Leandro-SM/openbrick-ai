@@ -12,6 +12,7 @@ import requests
 import yaml
 
 from .llm import LLMEngine
+from .test_data import _quote_col_ident
 from .warehouse import BaseWarehouseClient
 
 
@@ -44,25 +45,89 @@ class BusinessReportBuilder:
         top_n: int = 20,
     ) -> BusinessReportResult:
         safe_tbl = re.sub(r"[^a-zA-Z0-9_.]", "", table_name)
-        schema_cols = {c["name"] for c in self.client.get_table_schema(safe_tbl)}
+        raw_schema = self.client.get_table_schema(safe_tbl)
+        # Preserve StopIteration contract when table does not exist or has no visible columns
+        first_entry = next(iter(raw_schema))
+        schema_cols = {c["name"] for c in raw_schema}
 
-        safe_group = group_by_col if group_by_col in schema_cols else next(iter(schema_cols))
-        safe_metric = metric_col if metric_col in schema_cols else safe_group
+        numeric_prefixes = (
+            "BIGINT",
+            "INT",
+            "INTEGER",
+            "SMALLINT",
+            "TINYINT",
+            "DOUBLE",
+            "FLOAT",
+            "REAL",
+            "DECIMAL",
+            "NUMERIC",
+            "NUMBER",
+        )
+        numeric_cols = [
+            c["name"]
+            for c in raw_schema
+            if str(c.get("type", "")).upper().strip().startswith(numeric_prefixes)
+        ]
+        non_id_string_cols = [
+            c["name"]
+            for c in raw_schema
+            if c["name"] not in numeric_cols
+            and not c["name"].lower().endswith("_id")
+            and c["name"].lower() != "id"
+        ]
+        preferred_dims = [
+            col_name
+            for col_name in non_id_string_cols
+            if not any(
+                skip in col_name.lower()
+                for skip in ("email", "cpf", "phone", "telefone", "comentario", "observacao", "raw_message", "mensagem", "feedback", "data", "date")
+            )
+        ]
+
+        if group_by_col in schema_cols:
+            safe_group = group_by_col
+        elif preferred_dims:
+            safe_group = preferred_dims[0]
+        elif non_id_string_cols:
+            safe_group = non_id_string_cols[0]
+        else:
+            safe_group = first_entry["name"]
+
         safe_agg = agg_func.upper() if agg_func.upper() in ALLOWED_AGGS else "COUNT"
 
-        metric_expr = "COUNT(*)" if safe_agg == "COUNT" else f"ROUND({safe_agg}({safe_metric}), 2)"
+        if metric_col in schema_cols:
+            safe_metric = metric_col
+        else:
+            non_id_numeric = [c for c in numeric_cols if not c.lower().endswith("_id") and c.lower() != "id"]
+            if non_id_numeric:
+                safe_metric = non_id_numeric[0]
+            elif numeric_cols:
+                safe_metric = numeric_cols[0]
+            else:
+                safe_metric = safe_group
+                if safe_agg in {"SUM", "AVG"}:
+                    safe_agg = "COUNT"
+
+        q_group = _quote_col_ident(safe_group)
+        q_metric = _quote_col_ident(safe_metric)
+        metric_expr = "COUNT(*)" if safe_agg == "COUNT" else f"ROUND({safe_agg}({q_metric}), 2)"
         where_clause = ""
         if filter_col and filter_col in schema_cols and filter_value.strip():
             escaped_val = filter_value.strip().replace("'", "''")
-            where_clause = f"\nWHERE CAST({filter_col} AS TEXT) LIKE '%{escaped_val}%'" if self.client.is_demo else f"\nWHERE CAST({filter_col} AS STRING) ILIKE '%{escaped_val}%'"
+            q_filter = _quote_col_ident(filter_col)
+            where_clause = (
+                f"\nWHERE CAST({q_filter} AS TEXT) LIKE '%{escaped_val}%'"
+                if self.client.is_demo
+                else f"\nWHERE CAST({q_filter} AS STRING) ILIKE '%{escaped_val}%'"
+            )
 
         sql = (
             f"SELECT\n"
-            f"  {safe_group} AS segment,\n"
+            f"  {q_group} AS segment,\n"
             f"  {metric_expr} AS metric_value\n"
             f"FROM {safe_tbl}"
             f"{where_clause}\n"
-            f"GROUP BY {safe_group}\n"
+            f"GROUP BY {q_group}\n"
             f"ORDER BY metric_value DESC\n"
             f"LIMIT {int(top_n)}"
         )

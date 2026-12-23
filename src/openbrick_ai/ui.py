@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import os
+import re
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -936,11 +937,19 @@ def build_app(default_demo_mode: bool = True) -> gr.Blocks:
                         selected_tbl = cand
                         break
 
+                overwrite_note = (
+                    "\n\nℹ️ _Nota de segurança: 'Recriar tabela do zero (DROP & CREATE)' foi ignorado no modo "
+                    "**Popular tabela já existente** para preservar os registros originais da tabela._"
+                    if (use_existing and bool(overwrite))
+                    else ""
+                )
+
                 if res.dry_run:
                     status_md = (
                         f"🧪 **Prévia gerada em modo Dry-Run!** · **Tabela alvo:** `{res.full_table_name}` · "
                         f"**Linhas sintéticas:** `{res.rows_generated}` · **Colunas:** `{len(res.schema_columns)}` · "
                         f"Clique em **Aplicar SQL da Prévia** ou marque a execução automática para criar no Lakehouse."
+                        f"{overwrite_note}"
                     )
                 else:
                     status_md = (
@@ -949,12 +958,14 @@ def build_app(default_demo_mode: bool = True) -> gr.Blocks:
                         f"**Colunas:** `{len(res.schema_columns)}` · "
                         f"**Economia DBU estimada:** `US$ {res.estimated_dbu_usd_saved:.4f}`\n\n"
                         f"👉 _A tabela já está disponível nas abas **Explorer SQL**, **Batch AI Studio**, **Governança & LGPD** e **Relatórios No-Code**!_"
+                        f"{overwrite_note}"
                     )
 
                 dd_update = gr.update(choices=tables, value=selected_tbl) if selected_tbl else gr.update(choices=tables)
+                explorer_sch_update = _schema_to_df(client, selected_tbl) if (selected_tbl and not res.dry_run) else gr.update()
                 return (
                     new_holder,
-                    res.sql_statements,
+                    [] if not res.dry_run else res.sql_statements,
                     status_md,
                     res.dataframe,
                     sch_preview_df,
@@ -965,6 +976,7 @@ def build_app(default_demo_mode: bool = True) -> gr.Blocks:
                     dd_update,
                     dd_update,
                     _format_llm_status(llm),
+                    explorer_sch_update,
                 )
             except Exception as exc:
                 return (
@@ -980,6 +992,7 @@ def build_app(default_demo_mode: bool = True) -> gr.Blocks:
                     gr.update(),
                     gr.update(),
                     _format_llm_status(llm),
+                    gr.update(),
                 )
 
         def on_apply_seed_sql(
@@ -997,14 +1010,35 @@ def build_app(default_demo_mode: bool = True) -> gr.Blocks:
             if not statements:
                 return (
                     new_holder,
-                    "⚠️ Gere uma tabela de teste primeiro para criar os comandos SQL.",
+                    "⚠️ Gere uma prévia em **Dry-Run** primeiro (ou gere uma nova prévia se o SQL anterior já foi aplicado).",
                     gr.update(),
                     gr.update(),
+                    gr.update(),
+                    [],
                     gr.update(),
                 )
             try:
                 res = client.execute_statements(list(statements), dry_run=False)
                 tables = client.list_tables()
+                selected_tbl = None
+                for stmt in statements:
+                    m_tbl = re.search(
+                        r"(?:CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?|INSERT\s+INTO\s+)([^\s(;]+)",
+                        stmt,
+                        re.IGNORECASE,
+                    )
+                    if m_tbl:
+                        raw_target = m_tbl.group(1).strip("`")
+                        short_target = raw_target.split(".")[-1]
+                        for cand in (raw_target, short_target):
+                            if cand in tables:
+                                selected_tbl = cand
+                                break
+                    if selected_tbl:
+                        break
+
+                dd_update = gr.update(choices=tables, value=selected_tbl) if selected_tbl else gr.update(choices=tables)
+                explorer_sch_update = _schema_to_df(client, selected_tbl) if selected_tbl else gr.update()
                 msg = (
                     f"✅ **SQL aplicado com sucesso no Lakehouse!** `{res.get('executed_count', 0)}` comandos executados "
                     f"(`{res.get('status', '')}`). A tabela já está pronta para uso em todas as abas."
@@ -1012,9 +1046,11 @@ def build_app(default_demo_mode: bool = True) -> gr.Blocks:
                 return (
                     new_holder,
                     msg,
-                    gr.update(choices=tables),
-                    gr.update(choices=tables),
-                    gr.update(choices=tables),
+                    dd_update,
+                    dd_update,
+                    dd_update,
+                    [],
+                    explorer_sch_update,
                 )
             except Exception as exc:
                 return (
@@ -1022,6 +1058,8 @@ def build_app(default_demo_mode: bool = True) -> gr.Blocks:
                     f"❌ **Erro ao aplicar SQL da tabela de teste:** {exc}",
                     gr.update(),
                     gr.update(),
+                    gr.update(),
+                    list(statements),
                     gr.update(),
                 )
 
@@ -1326,12 +1364,21 @@ def build_app(default_demo_mode: bool = True) -> gr.Blocks:
                 rep_table_dd,
                 seed_existing_table_dd,
                 llm_status,
+                schema_df,
             ],
         )
         apply_seed_sql_btn.click(
             fn=on_apply_seed_sql,
             inputs=[client_state, *conn_inputs, seed_sql_state],
-            outputs=[client_state, seed_status, explorer_table_dd, rep_table_dd, seed_existing_table_dd],
+            outputs=[
+                client_state,
+                seed_status,
+                explorer_table_dd,
+                rep_table_dd,
+                seed_existing_table_dd,
+                seed_sql_state,
+                schema_df,
+            ],
         )
 
         run_batch_btn.click(

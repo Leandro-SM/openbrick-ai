@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from dataclasses import dataclass
@@ -120,8 +121,33 @@ class DemoLakehouseClient(BaseWarehouseClient):
         self.catalog = "demo_lakehouse"
         self.schema = "ops_analytics"
         self._conn = sqlite3.connect(":memory:", check_same_thread=False)
+        self._register_spark_compat_functions()
         self._comments: Dict[str, str] = {}
         self._seed_demo_data()
+
+    def _register_spark_compat_functions(self) -> None:
+        """Register Databricks/Spark SQL complex constructor functions (ARRAY, MAP, NAMED_STRUCT) in SQLite."""
+        self._conn.create_function(
+            "ARRAY",
+            -1,
+            lambda *args: json.dumps(list(args), ensure_ascii=False),
+        )
+        self._conn.create_function(
+            "MAP",
+            -1,
+            lambda *args: json.dumps(
+                {str(args[i]): args[i + 1] for i in range(0, len(args) - 1, 2)},
+                ensure_ascii=False,
+            ),
+        )
+        self._conn.create_function(
+            "NAMED_STRUCT",
+            -1,
+            lambda *args: json.dumps(
+                {str(args[i]): args[i + 1] for i in range(0, len(args) - 1, 2)},
+                ensure_ascii=False,
+            ),
+        )
 
     def _seed_demo_data(self) -> None:
         cur = self._conn.cursor()
@@ -230,15 +256,24 @@ class DemoLakehouseClient(BaseWarehouseClient):
     def query_df(self, sql: str, limit: Optional[int] = None, bypass_readonly: bool = False) -> pd.DataFrame:
         enforce_ro = self.read_only and not bypass_readonly
         cleaned = validate_sql_safety(sql, read_only=enforce_ro)
-        # Normalize 3-part Unity Catalog table names if present in demo queries (outside string literals)
-        known_tables = self.list_tables()
+        # Normalize 3-part (and schema-qualified 2-part) Unity Catalog table names outside string literals
+        known_tables = sorted(self.list_tables(), key=len, reverse=True)
         if known_tables:
+            safe_sch = re.escape(self.schema)
+
             def _norm_query_tables(chunk: str) -> str:
                 for tbl in known_tables:
+                    esc_tbl = re.escape(tbl)
                     chunk = re.sub(
-                        rf"`?[a-zA-Z0-9_]+`?\.`?[a-zA-Z0-9_]+`?\.`?{re.escape(tbl)}`?",
-                        tbl,
+                        rf"`?[a-zA-Z0-9_]+`?\.`?[a-zA-Z0-9_]+`?\.`?({esc_tbl})`?(?![a-zA-Z0-9_`])",
+                        r"\1",
                         chunk,
+                    )
+                    chunk = re.sub(
+                        rf"`?(?:{safe_sch}|default)`?\.`?({esc_tbl})`?(?![a-zA-Z0-9_`])",
+                        r"\1",
+                        chunk,
+                        flags=re.IGNORECASE,
                     )
                 return chunk
 
@@ -278,17 +313,32 @@ class DemoLakehouseClient(BaseWarehouseClient):
             elif m_tbl or re.search(r"^\s*ALTER\s+TABLE\b[\s\S]*\bSET\s+TAGS\b", s, re.IGNORECASE):
                 executed.append(s)
             else:
-                # Normalize 3-part table references and ANSI typed literals only outside string literals
+                m_drop = re.match(r"^\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([^\s;]+)", s, re.IGNORECASE)
+                if m_drop:
+                    dropped_short = m_drop.group(1).strip("`").split(".")[-1].strip("`")
+                    for key in [k for k in self._comments if k.startswith(f"{dropped_short}.")]:
+                        del self._comments[key]
+
+                # Normalize 3-part/2-part table references and ANSI typed literals only outside string literals
                 is_ddl = bool(re.match(r"^\s*(?:CREATE|ALTER)\s+TABLE\b", s, re.IGNORECASE))
+                safe_sch = re.escape(self.schema)
 
                 def _adapt_unquoted(chunk: str) -> str:
                     out = re.sub(
-                        r"`?[a-zA-Z0-9_]+`?\.`?[a-zA-Z0-9_]+`?\.`?([a-zA-Z0-9_]+)`?",
+                        r"`?[a-zA-Z0-9_]+`?\.`?[a-zA-Z0-9_]+`?\.`?([a-zA-Z0-9_]+)`?(?![a-zA-Z0-9_`])",
                         r"\1",
                         chunk,
                     )
+                    out = re.sub(
+                        rf"`?(?:{safe_sch}|default)`?\.`?([a-zA-Z0-9_]+)`?(?![a-zA-Z0-9_`])",
+                        r"\1",
+                        out,
+                        flags=re.IGNORECASE,
+                    )
                     out = re.sub(r"\b(?:DATE|TIMESTAMP)\s+$", "", out, flags=re.IGNORECASE)
                     if is_ddl:
+                        while re.search(r"\b(?:ARRAY|MAP|STRUCT)\s*<[^<>]*>", out, flags=re.IGNORECASE):
+                            out = re.sub(r"\b(?:ARRAY|MAP|STRUCT)\s*<[^<>]*>", "TEXT", out, flags=re.IGNORECASE)
                         out = re.sub(r"\bSTRING\b", "TEXT", out, flags=re.IGNORECASE)
                         out = re.sub(r"\bDOUBLE\b", "REAL", out, flags=re.IGNORECASE)
                     return out
@@ -388,14 +438,25 @@ class DatabricksWarehouseClient(BaseWarehouseClient):
         df = self.query_df(f"DESCRIBE TABLE {full_name}")
         cols: List[Dict[str, str]] = []
         for _, row in df.iterrows():
-            col_name = str(row.get("col_name", "")).strip()
+            raw_col = row.get("col_name")
+            if raw_col is None or pd.isna(raw_col):
+                break
+            col_name = str(raw_col).strip()
             if not col_name or col_name.startswith("#"):
                 break
+            raw_type = row.get("data_type")
+            col_type = (
+                "STRING"
+                if (raw_type is None or pd.isna(raw_type) or not str(raw_type).strip())
+                else str(raw_type).strip()
+            )
+            raw_comment = row.get("comment")
+            col_comment = "" if (raw_comment is None or pd.isna(raw_comment)) else str(raw_comment).strip()
             cols.append(
                 {
                     "name": col_name,
-                    "type": str(row.get("data_type", "STRING")),
-                    "comment": str(row.get("comment", "") or ""),
+                    "type": col_type,
+                    "comment": col_comment,
                 }
             )
         return cols
