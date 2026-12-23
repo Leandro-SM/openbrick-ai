@@ -186,11 +186,38 @@ class LLMEngine:
                 )
 
             if "sentiment" in low:
-                neg = any(k in low for k in ["erro", "lento", "reclamando", "travou", "problema", "urgente"])
+                neg = any(
+                    k in low
+                    for k in [
+                        "erro",
+                        "lento",
+                        "reclamando",
+                        "travou",
+                        "problema",
+                        "urgente",
+                        "atraso",
+                        "demorou",
+                        "péssimo",
+                        "pessimo",
+                        "ruim",
+                        "insatisfeito",
+                        "fila",
+                        "descaso",
+                    ]
+                )
                 return json.dumps(
                     {
                         "sentiment": "negative" if neg else "neutral_or_positive",
                         "confidence": 0.91 if neg else 0.84,
+                    },
+                    ensure_ascii=False,
+                )
+
+            if "synthetic_table_plan" in low:
+                return json.dumps(
+                    {
+                        "engine": "smart-offline",
+                        "table_comment": "Tabela sintética de teste gerada automaticamente pelo OpenBrick-AI.",
                     },
                     ensure_ascii=False,
                 )

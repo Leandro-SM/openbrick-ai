@@ -28,6 +28,13 @@ DANGEROUS_CTE_DML = re.compile(
 
 _SQL_COMMENTS_RE = re.compile(r"(--[^\n]*)|(/\*[\s\S]*?\*/)")
 _SQL_LITERALS_RE = re.compile(r"('(?:''|[^'])*')|(\"(?:\"\"|[^\"])*\")|(`[^`]*`)")
+_SINGLE_QUOTED_RE = re.compile(r"('(?:''|[^'])*')")
+
+
+def _transform_unquoted_sql(sql: str, transform_fn: Any) -> str:
+    """Apply a SQL token transformation only outside single-quoted string literals."""
+    parts = _SINGLE_QUOTED_RE.split(sql)
+    return "".join(part if idx % 2 == 1 else transform_fn(part) for idx, part in enumerate(parts))
 
 
 class SQLGuardrailError(PermissionError):
@@ -223,13 +230,19 @@ class DemoLakehouseClient(BaseWarehouseClient):
     def query_df(self, sql: str, limit: Optional[int] = None, bypass_readonly: bool = False) -> pd.DataFrame:
         enforce_ro = self.read_only and not bypass_readonly
         cleaned = validate_sql_safety(sql, read_only=enforce_ro)
-        # Normalize 3-part Unity Catalog table names if present in demo queries
-        for tbl in self.list_tables():
-            cleaned = re.sub(
-                rf"\b[a-zA-Z0-9_]+\.[a-zA-Z0-9_]+\.{tbl}\b",
-                tbl,
-                cleaned,
-            )
+        # Normalize 3-part Unity Catalog table names if present in demo queries (outside string literals)
+        known_tables = self.list_tables()
+        if known_tables:
+            def _norm_query_tables(chunk: str) -> str:
+                for tbl in known_tables:
+                    chunk = re.sub(
+                        rf"`?[a-zA-Z0-9_]+`?\.`?[a-zA-Z0-9_]+`?\.`?{re.escape(tbl)}`?",
+                        tbl,
+                        chunk,
+                    )
+                return chunk
+
+            cleaned = _transform_unquoted_sql(cleaned, _norm_query_tables)
         if limit and re.match(r"^\s*SELECT\b", cleaned, re.IGNORECASE) and "LIMIT" not in cleaned.upper():
             cleaned = cleaned.rstrip(";") + f" LIMIT {int(limit)}"
         return pd.read_sql_query(cleaned, self._conn)
@@ -252,21 +265,35 @@ class DemoLakehouseClient(BaseWarehouseClient):
                 continue
             # Simulate Unity Catalog COMMENT ON / ALTER TABLE ... COMMENT in SQLite demo
             m_col = re.search(
-                r"ALTER\s+TABLE\s+([^\s]+)\s+ALTER\s+COLUMN\s+([^\s]+)\s+COMMENT\s+'([^']*)'",
+                r"ALTER\s+TABLE\s+([^\s]+)\s+ALTER\s+COLUMN\s+([^\s]+)\s+COMMENT\s+'((?:''|[^'])*)'",
                 s,
                 re.IGNORECASE,
             )
-            m_tbl = re.search(r"COMMENT\s+ON\s+TABLE\s+([^\s]+)\s+IS\s+'([^']*)'", s, re.IGNORECASE)
+            m_tbl = re.search(r"COMMENT\s+ON\s+TABLE\s+([^\s]+)\s+IS\s+'((?:''|[^'])*)'", s, re.IGNORECASE)
             if m_col:
-                tbl_short = m_col.group(1).split(".")[-1]
-                self._comments[f"{tbl_short}.{m_col.group(2)}"] = m_col.group(3)
+                tbl_short = m_col.group(1).strip("`").split(".")[-1].strip("`")
+                col_short = m_col.group(2).strip("`")
+                self._comments[f"{tbl_short}.{col_short}"] = m_col.group(3).replace("''", "'")
                 executed.append(s)
-            elif m_tbl or "SET TAGS" in s.upper():
+            elif m_tbl or re.search(r"^\s*ALTER\s+TABLE\b[\s\S]*\bSET\s+TAGS\b", s, re.IGNORECASE):
                 executed.append(s)
             else:
-                # Normalize 3-part table references for SQLite write-back
-                s_sqlite = re.sub(r"\b[a-zA-Z0-9_]+\.[a-zA-Z0-9_]+\.([a-zA-Z0-9_]+)\b", r"\1", s)
-                s_sqlite = s_sqlite.replace("STRING", "TEXT").replace("DOUBLE", "REAL")
+                # Normalize 3-part table references and ANSI typed literals only outside string literals
+                is_ddl = bool(re.match(r"^\s*(?:CREATE|ALTER)\s+TABLE\b", s, re.IGNORECASE))
+
+                def _adapt_unquoted(chunk: str) -> str:
+                    out = re.sub(
+                        r"`?[a-zA-Z0-9_]+`?\.`?[a-zA-Z0-9_]+`?\.`?([a-zA-Z0-9_]+)`?",
+                        r"\1",
+                        chunk,
+                    )
+                    out = re.sub(r"\b(?:DATE|TIMESTAMP)\s+$", "", out, flags=re.IGNORECASE)
+                    if is_ddl:
+                        out = re.sub(r"\bSTRING\b", "TEXT", out, flags=re.IGNORECASE)
+                        out = re.sub(r"\bDOUBLE\b", "REAL", out, flags=re.IGNORECASE)
+                    return out
+
+                s_sqlite = _transform_unquoted_sql(s, _adapt_unquoted)
                 cur.execute(s_sqlite)
                 executed.append(s)
         self._conn.commit()

@@ -21,6 +21,7 @@ from .automations import (
 from .batch_ai import BATCH_PRESETS, BatchAIRunner
 from .governance import GovernanceAuditor
 from .llm import LLMConfig, LLMEngine
+from .test_data import TEST_TABLE_PRESETS, TestTableGenerator
 from .warehouse import BaseWarehouseClient, DatabricksConfig, SQLGuardrailError, create_client
 
 
@@ -174,11 +175,12 @@ def build_app(default_demo_mode: bool = True) -> gr.Blocks:
         client_state = gr.State(value=None)
         writeback_sql_state = gr.State(value=[])
         uc_sql_state = gr.State(value=[])
+        seed_sql_state = gr.State(value=[])
 
         gr.Markdown(
             "# 🧱 OpenBrick-AI — Suíte Open-Source de IA & Automação para Databricks\n"
-            "Execute **SQL Explorer**, **Batch AI Studio**, **Governança & LGPD** e **Automações FinOps** "
-            "no Google Colab ou localmente com **Zero DBUs de Model Serving**."
+            "Execute **Explorer SQL**, **Gerador de Tabelas de Teste (IA)**, **Batch AI Studio**, **Governança & LGPD** "
+            "e **Automações FinOps** no Google Colab ou localmente com **Zero DBUs de Model Serving**."
         )
 
         with gr.Accordion("🔌 Conexão Databricks SQL Warehouse & Motor LLM", open=True):
@@ -307,6 +309,92 @@ def build_app(default_demo_mode: bool = True) -> gr.Blocks:
                 with gr.Row():
                     explorer_csv_file = gr.File(label="Download CSV")
                     explorer_xlsx_file = gr.File(label="Download Excel (.xlsx)")
+
+            # ==================== ABA 2: Tabelas de Teste & Dados Sintéticos ====================
+            with gr.Tab("🧪 Tabelas de Teste & Dados Sintéticos"):
+                gr.Markdown(
+                    "Descreva em linguagem natural o cenário que deseja simular (ex.: **CSAT de atendimentos médicos**, "
+                    "**pedidos de e-commerce**, **transações PIX**) ou selecione uma **tabela já existente** no seu Databricks "
+                    "para criar e popular registros sintéticos realistas automaticamente — prontos para usar em todas as outras abas."
+                )
+                with gr.Row():
+                    seed_preset_dd = gr.Dropdown(
+                        label="Cenário Rápido (Preset)",
+                        choices=[(v["label"], k) for k, v in TEST_TABLE_PRESETS.items()],
+                        value="medical_csat",
+                        scale=2,
+                    )
+                    seed_target_mode = gr.Radio(
+                        label="Modo de Destino no Lakehouse",
+                        choices=[
+                            ("Criar nova tabela (ou inserir se existir)", "create_new"),
+                            ("Popular tabela já existente (usar schema atual)", "populate_existing"),
+                        ],
+                        value="create_new",
+                        scale=2,
+                    )
+                with gr.Row():
+                    seed_table_name = gr.Textbox(
+                        label="Nome da Nova Tabela (deixe vazio para inferir automaticamente da descrição)",
+                        value=TEST_TABLE_PRESETS["medical_csat"]["default_table"],
+                        placeholder="Ex.: csat_atendimentos_medicos ou main.default.csat_medico",
+                        scale=2,
+                    )
+                    seed_existing_table_dd = gr.Dropdown(
+                        label="Tabela Existente Conectada (usada no modo 'Popular tabela já existente')",
+                        choices=initial_tables,
+                        value=default_table,
+                        allow_custom_value=True,
+                        scale=2,
+                    )
+                seed_prompt = gr.Textbox(
+                    label="Descreva o que você quer simular",
+                    lines=3,
+                    value=TEST_TABLE_PRESETS["medical_csat"]["description"],
+                    placeholder="Ex.: Quero simular um CSAT de atendimentos de médico com especialidade, tempo de espera, nota de 1 a 5 e comentário do paciente...",
+                )
+                with gr.Row():
+                    seed_rows_slider = gr.Slider(
+                        label="Quantidade de Linhas Sintéticas",
+                        minimum=1,
+                        maximum=500,
+                        step=1,
+                        value=20,
+                        scale=2,
+                    )
+                    seed_auto_apply = gr.Checkbox(
+                        label="Criar e popular automaticamente no Databricks / Lakehouse (desmarque para Dry-Run)",
+                        value=True,
+                        scale=2,
+                    )
+                    seed_overwrite = gr.Checkbox(
+                        label="Recriar tabela do zero se já existir (DROP & CREATE)",
+                        value=False,
+                        scale=1,
+                    )
+                with gr.Row():
+                    run_seed_btn = gr.Button("✨ Gerar, Criar e Popular Tabela", variant="primary", scale=3)
+                    apply_seed_sql_btn = gr.Button("💾 Aplicar SQL da Prévia (pós Dry-Run)", variant="secondary", scale=1)
+                seed_status = gr.Markdown(
+                    "ℹ️ Descreva seu cenário (como **CSAT de atendimentos médicos**) e clique em **Gerar, Criar e Popular Tabela**."
+                )
+                seed_preview_df = gr.Dataframe(
+                    label="Dados Sintéticos Gerados",
+                    interactive=False,
+                )
+                with gr.Row():
+                    seed_csv_file = gr.File(label="Download CSV Sintético")
+                    seed_xlsx_file = gr.File(label="Download Excel Sintético (.xlsx)")
+                with gr.Row():
+                    seed_schema_df = gr.Dataframe(
+                        label="Schema da Tabela (Colunas, Tipos e Comentários)",
+                        interactive=False,
+                    )
+                    seed_sql_code = gr.Code(
+                        label="SQL Gerado (CREATE TABLE + Comentários Unity Catalog + INSERT INTO)",
+                        language="sql",
+                        value="",
+                    )
 
             # ==================== ABA 2: Batch AI Studio ====================
             with gr.Tab("🤖 Batch AI Studio"):
@@ -560,12 +648,14 @@ def build_app(default_demo_mode: bool = True) -> gr.Blocks:
                     status_txt,
                     gr.update(choices=tables, value=first_tbl),
                     gr.update(choices=tables, value=rep_tbl),
+                    gr.update(choices=tables, value=first_tbl),
                     sch_df,
                 )
             except Exception as exc:
                 return (
                     holder,
                     f"❌ **Erro ao conectar:** {exc}",
+                    gr.update(),
                     gr.update(),
                     gr.update(),
                     pd.DataFrame(columns=["Coluna", "Tipo", "Comentário"]),
@@ -591,11 +681,12 @@ def build_app(default_demo_mode: bool = True) -> gr.Blocks:
                     new_holder,
                     gr.update(choices=tables, value=first_tbl),
                     gr.update(choices=tables, value=rep_tbl),
+                    gr.update(choices=tables, value=first_tbl),
                     sch_df,
                     f"🔄 Lista de tabelas atualizada ({len(tables)} encontradas).",
                 )
             except Exception as exc:
-                return holder, gr.update(), gr.update(), pd.DataFrame(), f"❌ Erro ao listar tabelas: {exc}"
+                return holder, gr.update(), gr.update(), gr.update(), pd.DataFrame(), f"❌ Erro ao listar tabelas: {exc}"
 
         def on_select_table(
             holder: Optional[_ClientHolder],
@@ -755,7 +846,13 @@ def build_app(default_demo_mode: bool = True) -> gr.Blocks:
         ):
             new_holder, client = _ensure_client(holder, is_demo, is_ro, host, path, token, cat, sch)
             if not statements:
-                return new_holder, "⚠️ Execute o **Batch AI** primeiro para gerar os comandos SQL de write-back.", gr.update(), gr.update()
+                return (
+                    new_holder,
+                    "⚠️ Execute o **Batch AI** primeiro para gerar os comandos SQL de write-back.",
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                )
             try:
                 res = client.execute_statements(list(statements), dry_run=bool(dry_run))
                 tables = client.list_tables()
@@ -768,9 +865,165 @@ def build_app(default_demo_mode: bool = True) -> gr.Blocks:
                     msg,
                     gr.update(choices=tables),
                     gr.update(choices=tables),
+                    gr.update(choices=tables),
                 )
             except Exception as exc:
-                return new_holder, f"❌ **Erro ao aplicar Write-Back:** {exc}", gr.update(), gr.update()
+                return new_holder, f"❌ **Erro ao aplicar Write-Back:** {exc}", gr.update(), gr.update(), gr.update()
+
+        def on_change_seed_preset(preset_key: str):
+            info = TEST_TABLE_PRESETS.get(preset_key or "custom", TEST_TABLE_PRESETS["custom"])
+            return info.get("description", ""), info.get("default_table", "")
+
+        def on_generate_test_table(
+            holder: Optional[_ClientHolder],
+            is_demo: bool,
+            is_ro: bool,
+            host: str,
+            path: str,
+            token: str,
+            cat: str,
+            sch: str,
+            provider: str,
+            model: str,
+            api_key: str,
+            base_url: str,
+            temperature: float,
+            max_tokens: int,
+            preset_key: str,
+            target_mode: str,
+            target_tbl: str,
+            existing_tbl: Optional[str],
+            prompt_text: str,
+            row_count: int,
+            auto_apply: bool,
+            overwrite: bool,
+        ):
+            new_holder, client = _ensure_client(holder, is_demo, is_ro, host, path, token, cat, sch)
+            llm = _build_llm(provider, model, api_key, base_url, temperature, max_tokens)
+            try:
+                use_existing = (target_mode or "create_new") == "populate_existing"
+                existing_arg = (existing_tbl or "").strip() if use_existing else ""
+                table_arg = "" if use_existing else (target_tbl or "").strip()
+
+                generator = TestTableGenerator(client, llm)
+                res = generator.create_test_table(
+                    description=prompt_text or "",
+                    table_name=table_arg,
+                    preset_key=preset_key or "custom",
+                    row_count=int(row_count),
+                    existing_table=existing_arg,
+                    overwrite=bool(overwrite),
+                    dry_run=not bool(auto_apply),
+                )
+
+                sch_preview_df = pd.DataFrame(
+                    [
+                        {
+                            "Coluna": c.get("name", ""),
+                            "Tipo": c.get("type", ""),
+                            "Comentário": c.get("comment", ""),
+                        }
+                        for c in res.schema_columns
+                    ]
+                )
+                csv_p, xlsx_p = _export_dataframe_files(res.dataframe, f"openbrick_teste_{res.short_table_name}")
+                sql_preview = "\n\n".join(res.sql_statements)
+
+                tables = client.list_tables()
+                selected_tbl = None
+                for cand in (res.full_table_name, res.short_table_name):
+                    if cand in tables:
+                        selected_tbl = cand
+                        break
+
+                if res.dry_run:
+                    status_md = (
+                        f"🧪 **Prévia gerada em modo Dry-Run!** · **Tabela alvo:** `{res.full_table_name}` · "
+                        f"**Linhas sintéticas:** `{res.rows_generated}` · **Colunas:** `{len(res.schema_columns)}` · "
+                        f"Clique em **Aplicar SQL da Prévia** ou marque a execução automática para criar no Lakehouse."
+                    )
+                else:
+                    status_md = (
+                        f"✅ **Tabela criada e populada com sucesso!** · **Tabela:** `{res.full_table_name}` · "
+                        f"**Modo:** `{res.mode}` · **Linhas inseridas:** `{res.rows_generated}` · "
+                        f"**Colunas:** `{len(res.schema_columns)}` · "
+                        f"**Economia DBU estimada:** `US$ {res.estimated_dbu_usd_saved:.4f}`\n\n"
+                        f"👉 _A tabela já está disponível nas abas **Explorer SQL**, **Batch AI Studio**, **Governança & LGPD** e **Relatórios No-Code**!_"
+                    )
+
+                dd_update = gr.update(choices=tables, value=selected_tbl) if selected_tbl else gr.update(choices=tables)
+                return (
+                    new_holder,
+                    res.sql_statements,
+                    status_md,
+                    res.dataframe,
+                    sch_preview_df,
+                    sql_preview,
+                    csv_p,
+                    xlsx_p,
+                    dd_update,
+                    dd_update,
+                    dd_update,
+                    _format_llm_status(llm),
+                )
+            except Exception as exc:
+                return (
+                    new_holder,
+                    [],
+                    f"❌ **Erro ao gerar/criar tabela de teste:** {exc}",
+                    pd.DataFrame(),
+                    pd.DataFrame(columns=["Coluna", "Tipo", "Comentário"]),
+                    "",
+                    None,
+                    None,
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    _format_llm_status(llm),
+                )
+
+        def on_apply_seed_sql(
+            holder: Optional[_ClientHolder],
+            is_demo: bool,
+            is_ro: bool,
+            host: str,
+            path: str,
+            token: str,
+            cat: str,
+            sch: str,
+            statements: List[str],
+        ):
+            new_holder, client = _ensure_client(holder, is_demo, is_ro, host, path, token, cat, sch)
+            if not statements:
+                return (
+                    new_holder,
+                    "⚠️ Gere uma tabela de teste primeiro para criar os comandos SQL.",
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                )
+            try:
+                res = client.execute_statements(list(statements), dry_run=False)
+                tables = client.list_tables()
+                msg = (
+                    f"✅ **SQL aplicado com sucesso no Lakehouse!** `{res.get('executed_count', 0)}` comandos executados "
+                    f"(`{res.get('status', '')}`). A tabela já está pronta para uso em todas as abas."
+                )
+                return (
+                    new_holder,
+                    msg,
+                    gr.update(choices=tables),
+                    gr.update(choices=tables),
+                    gr.update(choices=tables),
+                )
+            except Exception as exc:
+                return (
+                    new_holder,
+                    f"❌ **Erro ao aplicar SQL da tabela de teste:** {exc}",
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                )
 
         def on_run_audit(
             holder: Optional[_ClientHolder],
@@ -1016,18 +1269,18 @@ def build_app(default_demo_mode: bool = True) -> gr.Blocks:
         demo.load(
             fn=on_test_connection,
             inputs=[client_state, *conn_inputs],
-            outputs=[client_state, conn_status, explorer_table_dd, rep_table_dd, schema_df],
+            outputs=[client_state, conn_status, explorer_table_dd, rep_table_dd, seed_existing_table_dd, schema_df],
         )
 
         test_conn_btn.click(
             fn=on_test_connection,
             inputs=[client_state, *conn_inputs],
-            outputs=[client_state, conn_status, explorer_table_dd, rep_table_dd, schema_df],
+            outputs=[client_state, conn_status, explorer_table_dd, rep_table_dd, seed_existing_table_dd, schema_df],
         )
         refresh_tables_btn.click(
             fn=on_refresh_tables,
             inputs=[client_state, *conn_inputs],
-            outputs=[client_state, explorer_table_dd, rep_table_dd, schema_df, sql_status],
+            outputs=[client_state, explorer_table_dd, rep_table_dd, seed_existing_table_dd, schema_df, sql_status],
         )
         explorer_table_dd.change(
             fn=on_select_table,
@@ -1038,6 +1291,47 @@ def build_app(default_demo_mode: bool = True) -> gr.Blocks:
             fn=on_run_sql,
             inputs=[client_state, *conn_inputs, sql_editor],
             outputs=[client_state, sql_status, explorer_results_df, explorer_csv_file, explorer_xlsx_file],
+        )
+
+        seed_preset_dd.change(
+            fn=on_change_seed_preset,
+            inputs=[seed_preset_dd],
+            outputs=[seed_prompt, seed_table_name],
+        )
+        run_seed_btn.click(
+            fn=on_generate_test_table,
+            inputs=[
+                client_state,
+                *conn_inputs,
+                *llm_inputs,
+                seed_preset_dd,
+                seed_target_mode,
+                seed_table_name,
+                seed_existing_table_dd,
+                seed_prompt,
+                seed_rows_slider,
+                seed_auto_apply,
+                seed_overwrite,
+            ],
+            outputs=[
+                client_state,
+                seed_sql_state,
+                seed_status,
+                seed_preview_df,
+                seed_schema_df,
+                seed_sql_code,
+                seed_csv_file,
+                seed_xlsx_file,
+                explorer_table_dd,
+                rep_table_dd,
+                seed_existing_table_dd,
+                llm_status,
+            ],
+        )
+        apply_seed_sql_btn.click(
+            fn=on_apply_seed_sql,
+            inputs=[client_state, *conn_inputs, seed_sql_state],
+            outputs=[client_state, seed_status, explorer_table_dd, rep_table_dd, seed_existing_table_dd],
         )
 
         run_batch_btn.click(
@@ -1068,7 +1362,7 @@ def build_app(default_demo_mode: bool = True) -> gr.Blocks:
         apply_writeback_btn.click(
             fn=on_apply_writeback,
             inputs=[client_state, *conn_inputs, writeback_sql_state, batch_dry_run],
-            outputs=[client_state, writeback_status, explorer_table_dd, rep_table_dd],
+            outputs=[client_state, writeback_status, explorer_table_dd, rep_table_dd, seed_existing_table_dd],
         )
 
         run_audit_btn.click(

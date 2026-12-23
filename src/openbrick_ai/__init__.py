@@ -21,6 +21,14 @@ from .automations import (
     WebhookDispatcher,
     export_playbook_bundle,
 )
+from .test_data import (
+    TEST_TABLE_PRESETS,
+    TestTableGenerator,
+    TestTableResult,
+    infer_table_name_from_prompt,
+    normalize_table_identifier,
+    sanitize_sql_identifier,
+)
 
 __all__ = [
     "__version__",
@@ -43,4 +51,10 @@ __all__ = [
     "JobFailureDoctor",
     "WebhookDispatcher",
     "export_playbook_bundle",
+    "TEST_TABLE_PRESETS",
+    "TestTableGenerator",
+    "TestTableResult",
+    "infer_table_name_from_prompt",
+    "normalize_table_identifier",
+    "sanitize_sql_identifier",
 ]
