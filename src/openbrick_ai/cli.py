@@ -13,6 +13,7 @@ from .automations import BusinessReportBuilder, JobFailureDoctor
 from .batch_ai import BATCH_PRESETS, BatchAIRunner
 from .governance import GovernanceAuditor
 from .llm import LLMConfig, LLMEngine
+from .test_data import TEST_TABLE_PRESETS, TestTableGenerator
 from .warehouse import BaseWarehouseClient, DatabricksConfig, SQLGuardrailError, create_client
 
 
@@ -260,6 +261,61 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_seed(args: argparse.Namespace) -> int:
+    client, llm = _build_clients(args)
+    generator = TestTableGenerator(client, llm)
+    try:
+        res = generator.create_test_table(
+            description=getattr(args, "prompt", "") or "",
+            table_name=getattr(args, "table", "") or "",
+            preset_key=getattr(args, "preset", "custom") or "custom",
+            row_count=int(getattr(args, "rows", 15)),
+            existing_table=getattr(args, "existing_table", "") or "",
+            overwrite=bool(getattr(args, "overwrite", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+    except SQLGuardrailError as exc:
+        print(f"Erro de guardrail SQL: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        detail = str(exc).strip() or type(exc).__name__
+        print(f"Erro ao criar/popular tabela de teste: {detail}", file=sys.stderr)
+        return 1
+
+    out_path = getattr(args, "out", "") or ""
+    if out_path:
+        if out_path.lower().endswith(".json"):
+            res.dataframe.to_json(out_path, orient="records", force_ascii=False, indent=2)
+        else:
+            res.dataframe.to_csv(out_path, index=False)
+
+    if getattr(args, "json_output", False):
+        payload = {
+            "full_table_name": res.full_table_name,
+            "short_table_name": res.short_table_name,
+            "mode": res.mode,
+            "rows_generated": res.rows_generated,
+            "executed": res.executed,
+            "dry_run": res.dry_run,
+            "execution_status": res.execution_status,
+            "columns": res.schema_columns,
+            "sql_statements_count": len(res.sql_statements),
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        mode_lbl = "DRY-RUN (apenas prévia SQL)" if res.dry_run else "CRIADA E POPULADA"
+        print(
+            f"Tabela de teste [{mode_lbl}]: {res.full_table_name} | "
+            f"Modo: {res.mode} | Linhas: {res.rows_generated} | "
+            f"Colunas: {len(res.schema_columns)} | Comandos SQL: {len(res.sql_statements)}"
+        )
+        if out_path:
+            print(f"Dataset salvo em: {out_path}")
+        elif not res.dataframe.empty:
+            print(res.dataframe.head(10).to_string(index=False))
+    return 0
+
+
 def _cmd_demo(args: argparse.Namespace) -> int:
     client, llm = _build_clients(args, force_demo=True)
     ok, msg = client.test_connection()
@@ -350,6 +406,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_report.add_argument("--agg", default="SUM", help="Agregação (COUNT, SUM, AVG, MIN, MAX)")
     p_report.add_argument("--top-n", type=int, default=20, help="Limite de segmentos (padrão: 20)")
 
+    p_seed = subparsers.add_parser(
+        "seed",
+        parents=[common],
+        help="Criar e popular tabelas de teste com dados sintéticos realistas",
+    )
+    p_seed.add_argument(
+        "--prompt",
+        default="",
+        help="Descrição em linguagem natural do cenário (ex.: 'Simular CSAT de atendimentos de médico')",
+    )
+    p_seed.add_argument(
+        "--preset",
+        default="custom",
+        choices=list(TEST_TABLE_PRESETS.keys()),
+        help="Preset rápido de domínio (padrão: custom)",
+    )
+    p_seed.add_argument("--table", default="", help="Nome da tabela de destino (opcional; inferido automaticamente se vazio)")
+    p_seed.add_argument("--existing-table", default="", help="Nome de uma tabela já existente para popular mantendo o schema")
+    p_seed.add_argument("--rows", type=int, default=15, help="Quantidade de linhas sintéticas (padrão: 15)")
+    p_seed.add_argument("--overwrite", action="store_true", help="Recriar tabela do zero se já existir (DROP & CREATE)")
+    p_seed.add_argument("--dry-run", dest="dry_run", action="store_true", help="Apenas gerar SQL e prévia sem gravar no warehouse")
+    p_seed.add_argument("--out", default="", help="Salvar dados gerados em arquivo (.csv ou .json)")
+    p_seed.add_argument("--json", dest="json_output", action="store_true", help="Saída resumida em JSON")
+
     subparsers.add_parser("demo", parents=[common], help="Executar demonstração completa offline")
 
     return parser
@@ -367,6 +447,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "audit": _cmd_audit,
         "doctor": _cmd_doctor,
         "report": _cmd_report,
+        "seed": _cmd_seed,
         "demo": _cmd_demo,
     }
     handler = handlers.get(args.command)

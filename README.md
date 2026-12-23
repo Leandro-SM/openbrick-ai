@@ -19,7 +19,13 @@
 - **SQL Guardrails (`read_only=True` por padrão)**: bloqueia `DROP`, `TRUNCATE`, `DELETE`, `UPDATE`, `INSERT`, `MERGE`, `ALTER`, `CREATE`, `GRANT` e comandos encadeados antes mesmo de enviar ao warehouse.
 - Visualização de schema por tabela, execução de consultas e exportação direta para **CSV** e **Excel (`.xlsx`)**.
 
-### 2. ⚡ Batch AI Studio (`batch_ai.py` + Aba 2)
+### 2. 🧪 Tabelas de Teste & Dados Sintéticos com IA (`test_data.py` + Aba 2)
+- **Criação e população automática em 1 clique**: descreva em linguagem natural o cenário que deseja simular (ex.: *"Quero simular um CSAT de atendimentos de médico com especialidade, tempo de espera, nota de 1 a 5 e comentário do paciente"*) e o OpenBrick-AI projeta o schema, aplica comentários do Unity Catalog, gera linhas sintéticas realistas em `pt-BR` e grava automaticamente no seu **Databricks SQL Warehouse** (ou no **Sandbox Offline**).
+- **Conexão e população de tabelas existentes**: selecione qualquer tabela já existente no seu catálogo Databricks (`existing_table`), descreva o cenário desejado e o gerador inspeciona as colunas/tipos reais e insere novos registros compatíveis (respeitando a sequência de IDs existentes).
+- **Presets prontos de negócio** (`TEST_TABLE_PRESETS`): `medical_csat` (CSAT de Atendimentos Médicos), `ecommerce_orders` (Pedidos de E-commerce), `financial_pix_fraud` (Transações PIX & Antifraude), `hr_people_analytics` (Clima & eNPS de RH) e `custom` (qualquer domínio livre).
+- **Integração imediata com toda a suíte**: assim que criada, a tabela fica disponível para consultas SQL, classificação de sentimento/triagem no **Batch AI Studio**, varredura de dados pessoais na aba **Governança & LGPD** e gráficos executivos em **Relatórios No-Code**.
+
+### 3. ⚡ Batch AI Studio (`batch_ai.py` + Aba 3)
 - Alternativa aberta ao `ai_query()` com processamento paralelo configurável (`max_workers`).
 - Presets prontos:
   - `ticket_triage`: classificação de categoria, urgência (`CRITICAL` | `HIGH` | `NORMAL`), sentimento e ação recomendada.
@@ -29,12 +35,12 @@
 - Geração automática de instruções SQL para **Write-Back** no Lakehouse com suporte a **Dry-Run** (simulação segura antes de aplicar).
 - Telemetria em tempo real de tokens estimados e economia de DBUs em USD.
 
-### 3. 🛡️ Governança, Unity Catalog & LGPD (`governance.py` + Aba 3)
+### 4. 🛡️ Governança, Unity Catalog & LGPD (`governance.py` + Aba 4)
 - Auditoria multi-tabela automatizada com cálculo de percentual de nulos (`Null %`), cardinalidade (`Distinct`) e descrições semânticas geradas por IA.
 - **Scanner de PII / LGPD**: identifica padrões de `CPF_BR`, `CNPJ_BR`, `EMAIL`, `PHONE_BR`, `IPV4` e heurísticas de nomes sensíveis (`cpf`, `email`, `telefone`, `salario`, `token`, `senha`).
 - Exporta **Dicionário de Dados em Markdown**, **Diagrama ER em Mermaid** e **DDL para Unity Catalog** (`COMMENT ON TABLE`, `COMMENT ON COLUMN`, `SET TAGS ('pii' = '...')`), aplicável com modo **Dry-Run**.
 
-### 4. 📊 Automações, FinOps & Job Failure Doctor (`automations.py` + Aba 4)
+### 5. 📊 Automações, FinOps & Job Failure Doctor (`automations.py` + Aba 5)
 - **Relatórios Executivos No-Code (`BusinessReportBuilder`)**: equipes de Operações, Finanças, RH e Comercial selecionam tabela, dimensão, métrica, agregação (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`) e filtro opcional — gerando SQL seguro, gráfico interativo **Plotly** e resumo executivo em Markdown.
 - **Job Failure Doctor (`JobFailureDoctor`)**: analisa runs recentes com falha no Databricks (ou logs customizados colados pelo usuário), identifica a causa raiz (ex.: `OutOfMemoryError`, *data skew*, *schema drift*) e recomenda correções PySpark/SQL + otimizações FinOps.
 - **Webhooks & Playbooks (`WebhookDispatcher` + `export_playbook_bundle`)**: dispara ou simula (`dry_run=True`) alertas formatados para **Power Automate**, **Microsoft Teams**, **Slack**, **Discord** ou webhook genérico, além de exportar bundles prontos em **YAML + Python**.
@@ -52,6 +58,7 @@
                                         v
 +-----------------------------------------------------------------------------+
 |                        Orquestração & Automação                             |
+|  - TestTableGenerator (test_data.py): criação e população de tabelas IA     |
 |  - BatchAIRunner (batch_ai.py): triagem, sentimento, redação PII, writeback |
 |  - GovernanceAuditor (governance.py): Unity Catalog DDL, Mermaid, LGPD      |
 |  - BusinessReportBuilder / JobFailureDoctor / WebhookDispatcher (automations.py) |
@@ -83,6 +90,7 @@ openbrick-ai/
 │   ├── __init__.py                     # API pública do pacote
 │   ├── warehouse.py                    # Conexão Databricks + Demo Lakehouse + Guardrails
 │   ├── llm.py                          # Motor LLM multi-provedor com fallback offline
+│   ├── test_data.py                    # Criação e população automática de tabelas de teste
 │   ├── batch_ai.py                     # Operações Batch AI e SQL de write-back
 │   ├── governance.py                   # Auditoria Unity Catalog, Mermaid ER e scanner LGPD
 │   ├── automations.py                  # Relatórios No-Code, Job Doctor, Webhooks e Playbooks
@@ -130,6 +138,10 @@ openbrick status --json
 
 # Demonstração completa offline ponta a ponta
 openbrick demo
+
+# Criar e popular automaticamente uma tabela sintética de CSAT médico (ou use --dry-run para prévia)
+openbrick seed --prompt "Quero simular um CSAT de atendimentos de médico" --table csat_atendimentos_medicos --rows 15
+openbrick seed --existing-table gold_support_tickets --prompt "Novos chamados críticos de pipeline" --rows 5 --dry-run
 
 # Consultar tabelas no Sandbox (com SQL Guardrail ativo)
 openbrick query --sql "SELECT ticket_id, department, status FROM gold_support_tickets" --limit 5
